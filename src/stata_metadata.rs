@@ -113,9 +113,12 @@ pub fn metadata_from_macros(
     envelope.dataset_notes = read_indexed_list("pq_meta_dataset_note");
 
     // Value labels are indexed by a small integer (m), not by name, since
-    // Stata macro *names* are capped at 32 characters and a value-label
-    // name embedded directly into a macro name (e.g. a name-keyed
-    // "pq_meta_vallabel_defn_count_<name>") can blow past that.
+    // Stata local macro *names* are capped at 31 characters (32 including
+    // the "_" the plugin API prepends for locals) and a value-label name
+    // embedded directly into a macro name can blow past that. For the same
+    // reason the per-entry macros use the short pq_meta_vlcode_/vltext_
+    // prefixes: the old pq_meta_vallabel_defn_code_<m>_<i> overflowed once
+    // a label had 100+ entries (or 10+ entries with m >= 10).
     let n_vallabels: usize = get_macro("pq_meta_vallabel_count", false, None).parse().unwrap_or(0);
     let value_label_index: HashMap<String, usize> = (1..=n_vallabels)
         .map(|m| (get_macro(&format!("pq_meta_vallabel_name_{m}"), false, None), m))
@@ -185,13 +188,13 @@ fn read_indexed_list(prefix: &str) -> Vec<String> {
 }
 
 fn read_value_label_definition(m: usize) -> BTreeMap<String, String> {
-    let count: usize = get_macro(&format!("pq_meta_vallabel_defn_count_{m}"), false, None)
+    let count: usize = get_macro(&format!("pq_meta_vlcount_{m}"), false, None)
         .parse()
         .unwrap_or(0);
     let mut defn = BTreeMap::new();
     for i in 1..=count {
-        let code = get_macro(&format!("pq_meta_vallabel_defn_code_{m}_{i}"), false, None);
-        let text = get_macro(&format!("pq_meta_vallabel_defn_text_{m}_{i}"), false, None);
+        let code = get_macro(&format!("pq_meta_vlcode_{m}_{i}"), false, None);
+        let text = get_macro(&format!("pq_meta_vltext_{m}_{i}"), false, None);
         if !code.is_empty() {
             defn.insert(code, text);
         }
@@ -370,16 +373,16 @@ pub fn push_metadata_to_macros(envelope: &StataMetadataEnvelope) {
     }
 
     // Indexed by a small integer (m), not by name - see the matching note
-    // in metadata_from_macros about the 32-character macro-name limit.
+    // in metadata_from_macros about the 31-character macro-name limit.
     set_macro("pq_meta_vallabel_count", &envelope.value_labels.len().to_string(), false);
     for (m, (name, defn)) in envelope.value_labels.iter().enumerate() {
         let m = m + 1;
         set_macro(&format!("pq_meta_vallabel_name_{m}"), name, false);
-        set_macro(&format!("pq_meta_vallabel_defn_count_{m}"), &defn.len().to_string(), false);
+        set_macro(&format!("pq_meta_vlcount_{m}"), &defn.len().to_string(), false);
         for (i, (code, text)) in defn.iter().enumerate() {
             let idx = i + 1;
-            set_macro(&format!("pq_meta_vallabel_defn_code_{m}_{idx}"), code, false);
-            set_macro(&format!("pq_meta_vallabel_defn_text_{m}_{idx}"), text, false);
+            set_macro(&format!("pq_meta_vlcode_{m}_{idx}"), code, false);
+            set_macro(&format!("pq_meta_vltext_{m}_{idx}"), text, false);
         }
     }
 }

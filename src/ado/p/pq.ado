@@ -1069,10 +1069,10 @@ program pq_use_append
 					local m : list posof "`vlname'" in pq_meta_vallabel_names_all
 					if (`m' > 0) {
 						capture label drop `vlname'
-						local defn_count `pq_meta_vallabel_defn_count_`m''
+						local defn_count `pq_meta_vlcount_`m''
 						forvalues k = 1/`defn_count' {
-							label define `vlname' `pq_meta_vallabel_defn_code_`m'_`k'' ///
-								`"`macval(pq_meta_vallabel_defn_text_`m'_`k')'"', add
+							label define `vlname' `pq_meta_vlcode_`m'_`k'' ///
+								`"`macval(pq_meta_vltext_`m'_`k')'"', add
 						}
 					}
 				}
@@ -1442,10 +1442,12 @@ end
 //	backticks or $.
 //
 //	Staged macros are indexed by the integer `m', not by the value-label
-//	name itself: Stata macro *names* are capped at 32 characters (same as
-//	variable names), and a name-keyed macro name like
-//	pq_meta_vallabel_defn_count_<name> can exceed that for an ordinary
-//	label name. pq_meta_vallabel_name_`m' records the name separately.
+//	name itself: Stata local macro *names* are capped at 31 characters,
+//	and a name-keyed macro name like pq_meta_vlcount_<name> can exceed
+//	that for an ordinary label name. pq_meta_vallabel_name_`m' records the
+//	name separately. The per-entry prefixes are kept short (vlcode/vltext)
+//	for the same reason: pq_meta_vallabel_defn_code_<m>_<i> overflowed at
+//	100+ entries per label.
 capture mata: mata drop _pq_stage_vallabel_defn()
 mata:
 void _pq_stage_vallabel_defn(string scalar vlname, real scalar m)
@@ -1459,10 +1461,10 @@ void _pq_stage_vallabel_defn(string scalar vlname, real scalar m)
 	st_local("pq_meta_vallabel_name_" + prefix, vlname)
 
 	st_vlload(vlname, values, texts)
-	st_local("pq_meta_vallabel_defn_count_" + prefix, strofreal(rows(values)))
+	st_local("pq_meta_vlcount_" + prefix, strofreal(rows(values)))
 	for (i = 1; i <= rows(values); i++) {
-		st_local("pq_meta_vallabel_defn_code_" + prefix + "_" + strofreal(i), strofreal(values[i]))
-		st_local("pq_meta_vallabel_defn_text_" + prefix + "_" + strofreal(i), texts[i])
+		st_local("pq_meta_vlcode_" + prefix + "_" + strofreal(i), strofreal(values[i]))
+		st_local("pq_meta_vltext_" + prefix + "_" + strofreal(i), texts[i])
 	}
 }
 end
