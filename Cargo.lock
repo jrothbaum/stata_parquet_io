@@ -3099,7 +3099,7 @@ dependencies = [
 
 [[package]]
 name = "stata_parquet_io"
-version = "4.0.5"
+version = "4.0.6"
 dependencies = [
  "env_logger",
  "glob",
