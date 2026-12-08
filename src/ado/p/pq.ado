@@ -1463,7 +1463,9 @@ void _pq_stage_vallabel_defn(string scalar vlname, real scalar m)
 	st_vlload(vlname, values, texts)
 	st_local("pq_meta_vlcount_" + prefix, strofreal(rows(values)))
 	for (i = 1; i <= rows(values); i++) {
-		st_local("pq_meta_vlcode_" + prefix + "_" + strofreal(i), strofreal(values[i]))
+		//	%12.0g keeps every integer code exact (strofreal's default
+		//	%9.0g would print 1000000000 as 1.000e+09).
+		st_local("pq_meta_vlcode_" + prefix + "_" + strofreal(i), strofreal(values[i], "%12.0g"))
 		st_local("pq_meta_vltext_" + prefix + "_" + strofreal(i), texts[i])
 	}
 }
