@@ -41,11 +41,44 @@ pub static mut _stata_: *mut stata_sys::ST_plugin = ptr::null_mut();
 // detect it's too late.
 static POLARS_TOUCHED: AtomicBool = AtomicBool::new(false);
 
+/// Keep this DLL loaded for the life of the process.
+///
+/// Stata unloads plugins on `clear all`, `discard` and `program drop _all`, but the
+/// polars and rayon worker threads started by earlier calls are still alive. Once the
+/// module is unmapped they run freed code, and Stata crashes with an access violation
+/// in "pq.plugin_unloaded" or hangs. A pinned module ignores FreeLibrary; Stata can
+/// still drop and re-register the plugin as usual.
+#[cfg(windows)]
+fn pin_module() {
+    use std::ffi::c_void;
+
+    const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+    const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, address: *const c_void, module: *mut *mut c_void) -> i32;
+    }
+
+    let mut module: *mut c_void = ptr::null_mut();
+    // SAFETY: with FROM_ADDRESS the second argument is any address inside the module, and
+    // `module` is a valid out pointer. On failure the plugin behaves as it did before.
+    unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            pin_module as *const c_void,
+            &mut module,
+        );
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn pginit(p: *mut stata_sys::ST_plugin) -> stata_sys::ST_retcode {
     unsafe {
         _stata_ = p;
     }
+    #[cfg(windows)]
+    pin_module();
     // polars' defaults scan every file of a multi-file dataset at once and prefetch
     // 2 x n_threads row groups per file. Reads keep row order, so everything ahead of
     // the current file is buffered - close to the whole dataset in memory. These
