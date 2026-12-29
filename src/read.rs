@@ -1189,6 +1189,7 @@ pub fn read_to_stata(
         format: input_format.as_str().to_string(),
         parse_dates,
         infer_schema_length,
+        preserve_order,
     };
     let cached_lf: Option<LazyFrame> = fast_cache::take(&cache_key).map(|df: DataFrame| df.lazy());
     let loaded_from_cache = cached_lf.is_some();

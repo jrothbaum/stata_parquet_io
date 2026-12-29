@@ -53,6 +53,7 @@ pub fn file_summary(
     binary_to_string: bool,
     cast_strict: bool,
     safe_int64: bool,
+    preserve_order: bool,
 ) -> i32 {
     let prof = profile_timing_enabled();
     let t_total = Instant::now();
@@ -100,7 +101,7 @@ pub fn file_summary(
         safe_relaxed,
         asterisk_to_variable_name,
         input_format,
-        false,
+        preserve_order,
         csv_infer_schema_length,
         csv_try_parse_dates,
         None,
@@ -377,6 +378,7 @@ pub fn file_summary(
             format: input_format.as_str().to_string(),
             parse_dates,
             infer_schema_length,
+            preserve_order,
         };
         fast_cache::store(cache_key, cache_df);
         stats

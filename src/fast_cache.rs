@@ -9,6 +9,7 @@ pub struct FastCacheKey {
     pub format: String,
     pub parse_dates: bool,
     pub infer_schema_length: usize,
+    pub preserve_order: bool,
 }
 
 struct FastCache {
