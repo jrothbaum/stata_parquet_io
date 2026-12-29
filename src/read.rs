@@ -114,6 +114,16 @@ impl InputFormat {
         }
     }
 
+    /// Engine for queries that run directly on a scan of this format. SAS and SPSS scans
+    /// are polars AnonymousScans, which the streaming engine does not implement (it
+    /// panics with "unimplemented: AnonymousScan").
+    pub fn scan_engine(&self) -> Engine {
+        match self {
+            Self::Sas | Self::Spss => Engine::InMemory,
+            Self::Parquet | Self::Csv => Engine::Streaming,
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Parquet => "parquet",
@@ -1323,6 +1333,19 @@ pub fn read_to_stata(
             t_sql += t0.elapsed();
         }
     }
+    }
+
+    // Everything below runs on the streaming engine, which cannot execute a SAS/SPSS scan,
+    // so load the projected and filtered rows first. Plain reads of these formats never get
+    // here; they return through the readstat batch iterator above.
+    if !loaded_from_cache && matches!(input_format, InputFormat::Sas | InputFormat::Spss) {
+        df = match df.collect_with_engine(input_format.scan_engine()) {
+            Ok(result) => result.unwrap_single().lazy(),
+            Err(e) => {
+                display(&format!("Error reading {} file: {}", input_format.as_str(), e));
+                return Ok(198);
+            }
+        };
     }
 
     // Random sample: stream positions (within the filtered rows) to keep, already
