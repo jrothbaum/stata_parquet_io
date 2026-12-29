@@ -206,7 +206,7 @@ pub fn file_summary(
         .collect();
 
     if !int64_candidates.is_empty() {
-        match find_int64_precision_overflow_columns(&df, &int64_candidates) {
+        match find_int64_precision_overflow_columns(&df, &int64_candidates, input_format.scan_engine()) {
             Ok(overflow_cols) if !overflow_cols.is_empty() => {
                 if safe_int64 {
                     for name in &overflow_cols {
@@ -383,7 +383,7 @@ pub fn file_summary(
     } else {
         // Non-fast path: cache already cleared at top of function.
         if detailed {
-            match collect_row_count_and_string_lengths(&df, &matched_schema) {
+            match collect_row_count_and_string_lengths(&df, &matched_schema, input_format.scan_engine()) {
                 Ok(v) => v,
                 Err(e) => {
                     display(&format!("Error collecting detailed describe stats: {:?}", e));
@@ -394,12 +394,12 @@ pub fn file_summary(
             let n_rows = if let Some(sql) = sql_filter {
                 if matches!(input_format, InputFormat::Sas | InputFormat::Spss) {
                     filtered_row_count_readstat_with_sql(path, input_format, sql)
-                        .unwrap_or_else(|| get_row_count(&df).unwrap())
+                        .unwrap_or_else(|| get_row_count(&df, input_format.scan_engine()).unwrap())
                 } else {
-                    get_row_count(&df).unwrap()
+                    get_row_count(&df, input_format.scan_engine()).unwrap()
                 }
             } else {
-                get_metadata_row_count(path, input_format).unwrap_or_else(|| get_row_count(&df).unwrap())
+                get_metadata_row_count(path, input_format).unwrap_or_else(|| get_row_count(&df, input_format.scan_engine()).unwrap())
             };
             (n_rows, HashMap::new())
         }
@@ -584,6 +584,7 @@ fn safe_integer_type_overrides(
 fn find_int64_precision_overflow_columns(
     df: &LazyFrame,
     candidates: &[PlSmallStr],
+    engine: Engine,
 ) -> Result<Vec<PlSmallStr>, PolarsError> {
     const MAX_SAFE_INT_AS_DOUBLE: f64 = 9_007_199_254_740_992.0; // 2^53
 
@@ -597,7 +598,7 @@ fn find_int64_precision_overflow_columns(
         })
         .collect();
 
-    let stats_df = df.clone().select(stats_exprs).collect_with_engine(Engine::Streaming)?.unwrap_single();
+    let stats_df = df.clone().select(stats_exprs).collect_with_engine(engine)?.unwrap_single();
 
     let mut overflow_cols = Vec::new();
     for name in candidates {
@@ -616,6 +617,7 @@ fn find_int64_precision_overflow_columns(
 fn collect_row_count_and_string_lengths(
     df: &LazyFrame,
     schema: &Schema,
+    engine: Engine,
 ) -> Result<(usize, HashMap<PlSmallStr, usize>), PolarsError> {
     let string_columns: Vec<PlSmallStr> = schema
         .iter()
@@ -636,7 +638,7 @@ fn collect_row_count_and_string_lengths(
 
     // Streaming keeps memory bounded: the in-memory engine would materialize every
     // (filtered) string column across all files before taking the max.
-    let result_df = df.clone().select(exprs).collect_with_engine(Engine::Streaming)?.unwrap_single();
+    let result_df = df.clone().select(exprs).collect_with_engine(engine)?.unwrap_single();
 
     let n_rows = result_df
         .column("__n_rows")?
@@ -690,12 +692,12 @@ pub fn get_schema(path:&str) -> PolarsResult<Schema> {
     Ok(schema.as_ref().clone())
 }
 
-pub fn get_row_count(lazy_df: &LazyFrame) -> Result<usize, PolarsError> {
+pub fn get_row_count(lazy_df: &LazyFrame, engine: Engine) -> Result<usize, PolarsError> {
     // Create a new LazyFrame with just the count
 
     let count_df = lazy_df.clone()
                                 .select([len().alias("n_rows")])
-                                .collect_with_engine(Engine::Streaming)
+                                .collect_with_engine(engine)
                                 .unwrap()
                                 .unwrap_single();
 
