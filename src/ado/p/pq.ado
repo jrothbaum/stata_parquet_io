@@ -1,5 +1,8 @@
 *! pq - read/write parquet files with stata
-*! Version 4.0.6 - Fix statametadata for value labels with 100+ entries (macro names too long)
+*! Version 4.0.7 - SAS/SPSS variable labels, SPSS keep_values option and %tm/%tq dates; DECIMAL
+*!                 loads as double; %tm etc. saved as integers; fix preserve_order on small files,
+*!                 clear all crash, and panic on large SAS/SPSS files
+*!         4.0.6 - Fix statametadata for value labels with 100+ entries (macro names too long)
 *!         4.0.5 - Fix note text round-trip: no stray quotes in notes restored by `pq use`
 *!         4.0.4 - Write strings as large_string (not string_view) for R arrow compatibility
 *!         4.0.3 - Fix memory spike issues on hive partitions and subset loads
