@@ -12,7 +12,7 @@
 Import a file into Stata (format inferred from file extension; override with {opt format()}):
 
 {p 8 17 2}
-{cmd:pq use} [{varlist}] {cmd:using} {it:filename} [, {opt clear} {opt append} {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order}
+{cmd:pq use} [{varlist}] {cmd:using} {it:filename} [, {opt clear} {opt append} {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order} {opt keep_values}
 {opt compress} {opt compress_string_to_numeric} {opt random_n(integer 0)} {opt batch_size(integer)}
 {opt random_share(float 0.0)} {opt random_seed(integer 0)} {opt infer_schema_length(integer 10000)} {opt parse_dates}
 {opt format(string)} {opt fast} {opt drop(varlist)} {opt drop_strl} {opt nostatametadata} {opt metadata_only}
@@ -34,7 +34,7 @@ Format-specific shortcuts for import:
 Append a file to existing data (format inferred from file extension; override with {opt format()}):
 
 {p 8 17 2}
-{cmd:pq append} [{varlist}] {cmd:using} {it:filename} [, {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order} {opt compress}
+{cmd:pq append} [{varlist}] {cmd:using} {it:filename} [, {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order} {opt keep_values} {opt compress}
 {opt compress_string_to_numeric} {opt random_n(integer 0)} {opt batch_size(integer)}
 {opt random_share(float 0.0)} {opt random_seed(integer 0)} {opt infer_schema_length(integer 10000)} {opt parse_dates}
 {opt format(string)} {opt drop(varlist)} {opt drop_strl} {opt nostatametadata}
@@ -44,7 +44,7 @@ Append a file to existing data (format inferred from file extension; override wi
 Merge a file with existing data (format inferred from file extension; override with {opt format()}):
 
 {p 8 17 2}
-{cmd:pq merge} {it:merge_type} [{varlist}] {cmd:using} {it:filename} [, {merge_options} {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order} {opt compress}
+{cmd:pq merge} {it:merge_type} [{varlist}] {cmd:using} {it:filename} [, {merge_options} {opt in(range)} {opt if(expression)} {opt relaxed} {opt asterisk_to_variable(string)} {opt sort(varlist)} {opt preserve_order} {opt keep_values} {opt compress}
 {opt compress_string_to_numeric} {opt random_n(integer 0)} {opt batch_size(integer)}
 {opt random_share(float 0.0)} {opt random_seed(integer 0)} {opt infer_schema_length(integer 10000)} {opt parse_dates}
 {opt format(string)} {opt drop(varlist)} {opt drop_strl}
@@ -187,6 +187,18 @@ not treated as greater than values.
 {opt preserve_order} preserves source row order while reading SAS and SPSS files (for example via
 {cmd:pq use_sas} and {cmd:pq use_spss}).
 This can be useful for deterministic ordering across runs. For parquet/csv input, this option is ignored (with a note).
+
+{phang}
+{opt keep_values} (SPSS) loads numeric variables that have SPSS value labels as their numeric codes, with the
+labels attached as Stata value labels, instead of as strings holding the label text. Only integer codes can be
+Stata value labels; other labelled codes keep their values without a label. For parquet/csv input, this option
+is ignored (with a note).
+
+{pstd}
+Variable labels from SAS and SPSS files are applied on import, as are the SPSS file label and (with
+{opt keep_values}) value labels; {opt nostatametadata} skips them. SPSS month-year (MOYR) and quarter-year (QYR)
+variables are loaded as Stata {cmd:%tm} and {cmd:%tq} values, and week-year (WKYR) variables as the daily
+date ({cmd:%td}) of the start of the week.
 
 {phang}
 {opt compress} enables compression of data during the read operation to reduce memory usage.
@@ -373,6 +385,12 @@ int, long, float, double, etc.) along with the data. This information is restore
 time the file is loaded with {cmd:pq use} (unless {opt nostatametadata} is specified), so columns come back
 labeled and typed the same way they were saved. Cannot be combined with {opt label}.
 
+{pstd}
+Variables with a daily-date format ({cmd:%td}) are saved as Parquet {cmd:DATE} columns, and {cmd:%tc} as
+timestamps. Other period formats ({cmd:%tw}, {cmd:%tm}, {cmd:%tq}, {cmd:%th}, {cmd:%ty}, {cmd:%tb}) count
+weeks, months, quarters, etc. rather than days, so they are saved as plain integers; use {opt statametadata}
+to restore their display format on {cmd:pq use}.
+
 {phang}
 {opt chunk(integer 2147483647)} sets maximum rows per chunk for streaming writes.
 
@@ -551,6 +569,11 @@ to their original Parquet names unless you specify the {opt noautorename} option
 
 {pstd}
 Binary columns in Parquet files are dropped on import unless {opt binary_to_string} is specified, which decodes them as string variables.
+
+{pstd}
+Parquet {cmd:DECIMAL}, {cmd:FLOAT16} and 128-bit integer columns are loaded as doubles. Columns of types Stata
+cannot hold (lists, structs, durations, etc.) are dropped on import with a message; use {opt cast()} to load
+one as a supported type where Polars can convert it.
 
 {pstd}
 Parquet files written by R (e.g. via {cmd:haven} or {cmd:arrow}) may contain columns with Arrow extension types such as {cmd:arrow.r.vctrs} (used for labelled variables). These are automatically loaded as their underlying storage type (typically {cmd:double}); value label metadata is not preserved.

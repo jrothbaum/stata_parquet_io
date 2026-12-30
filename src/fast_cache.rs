@@ -9,6 +9,9 @@ pub struct FastCacheKey {
     pub format: String,
     pub parse_dates: bool,
     pub infer_schema_length: usize,
+    // SAS/SPSS scan options that change the rows' order or values.
+    pub preserve_order: bool,
+    pub keep_values: bool,
 }
 
 struct FastCache {

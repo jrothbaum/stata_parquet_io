@@ -49,6 +49,7 @@ use crate::utilities::{
 };
 
 use crate::downcast::{apply_cast, apply_user_cast};
+use crate::readstat_meta::{apply_transforms, apply_transforms_to_batch, readstat_info, ReadstatInfo};
 
 fn adaptive_batch_size(requested_rows: usize, n_cols: usize, n_rows: usize) -> usize {
     if n_rows == 0 {
@@ -321,26 +322,30 @@ pub fn scan_lazyframe(
         asterisk_to_variable_name,
         input_format,
         false,
+        false,
         None,
         false,
         None,
     )
 }
 
+/// `keep_values` (SAS/SPSS only): load value-labelled numeric columns as
+/// their numeric codes rather than as the label text.
 pub fn scan_lazyframe_with_options(
     path: &str,
     safe_relaxed: bool,
     asterisk_to_variable_name: Option<&str>,
     input_format: InputFormat,
     preserve_order: bool,
+    keep_values: bool,
     csv_infer_schema_length: Option<usize>,
     csv_try_parse_dates: bool,
     csv_schema: Option<SchemaRef>,
 ) -> Result<LazyFrame, PolarsError> {
     match input_format {
         InputFormat::Parquet => scan_lazyframe_parquet(path, safe_relaxed, asterisk_to_variable_name),
-        InputFormat::Sas => scan_lazyframe_readstat(path, ReadStatFormat::Sas, preserve_order),
-        InputFormat::Spss => scan_lazyframe_readstat(path, ReadStatFormat::Spss, preserve_order),
+        InputFormat::Sas => scan_lazyframe_readstat(path, ReadStatFormat::Sas, preserve_order, keep_values),
+        InputFormat::Spss => scan_lazyframe_readstat(path, ReadStatFormat::Spss, preserve_order, keep_values),
         InputFormat::Csv => scan_lazyframe_csv(path, csv_infer_schema_length, csv_try_parse_dates, csv_schema),
     }
 }
@@ -384,10 +389,20 @@ fn scan_lazyframe_parquet(
     
 }
 
+pub fn readstat_scan_options(preserve_order: bool, keep_values: bool) -> ReadStatScanOptions {
+    let mut options = ReadStatScanOptions::default();
+    if preserve_order {
+        options.preserve_order = Some(true);
+    }
+    options.value_labels_as_strings = Some(!keep_values);
+    options
+}
+
 fn scan_lazyframe_readstat(
     path: &str,
     format: ReadStatFormat,
     preserve_order: bool,
+    keep_values: bool,
 ) -> Result<LazyFrame, PolarsError> {
     if Path::new(path).is_dir() {
         return Err(PolarsError::ComputeError(
@@ -425,10 +440,7 @@ fn scan_lazyframe_readstat(
         file_paths.sort();
         let mut frames = Vec::with_capacity(file_paths.len());
         for file_path in file_paths {
-            let mut options = ReadStatScanOptions::default();
-            if preserve_order {
-                options.preserve_order = Some(true);
-            }
+            let options = readstat_scan_options(preserve_order, keep_values);
             frames.push(readstat_scan(&file_path, Some(options), Some(format))?);
         }
 
@@ -446,11 +458,7 @@ fn scan_lazyframe_readstat(
         );
     }
 
-    let mut options = ReadStatScanOptions::default();
-    if preserve_order {
-        options.preserve_order = Some(true);
-    }
-    readstat_scan(path, Some(options), Some(format))
+    readstat_scan(path, Some(readstat_scan_options(preserve_order, keep_values)), Some(format))
 }
 
 fn scan_lazyframe_csv(
@@ -810,6 +818,8 @@ pub fn filtered_row_count_readstat_with_sql(
     path: &str,
     input_format: InputFormat,
     sql_if: &str,
+    keep_values: bool,
+    readstat_info: Option<&ReadstatInfo>,
 ) -> Option<usize> {
     if Path::new(path).is_dir() || path.contains('*') || path.contains('?') || path.contains('[') {
         return None;
@@ -822,8 +832,7 @@ pub fn filtered_row_count_readstat_with_sql(
         Err(_) => None,
     };
 
-    let mut scan_opts = ReadStatScanOptions::default();
-    scan_opts.preserve_order = Some(true);
+    let scan_opts = readstat_scan_options(true, keep_values);
 
     let mut iter = readstat_batch_iter(
         path,
@@ -837,7 +846,7 @@ pub fn filtered_row_count_readstat_with_sql(
 
     let mut total_rows = 0usize;
     while let Some(batch_result) = iter.next() {
-        let batch = batch_result.ok()?;
+        let batch = apply_transforms_to_batch(batch_result.ok()?, readstat_info).ok()?;
         let filtered = apply_sql_filter_to_batch(batch, Some(sql_if)).ok()?;
         total_rows = total_rows.saturating_add(filtered.height());
     }
@@ -935,6 +944,8 @@ fn read_to_stata_from_readstat_batches(
     stata_offset: usize,
     batch_size: Option<usize>,
     preserve_order: bool,
+    keep_values: bool,
+    readstat_info: Option<&ReadstatInfo>,
 ) -> Result<i32, Box<dyn Error>> {
     if all_columns.is_empty() {
         set_macro("n_batches", "0", false);
@@ -961,12 +972,9 @@ fn read_to_stata_from_readstat_batches(
         None
     };
 
-    let mut scan_opts = ReadStatScanOptions::default();
+    let mut scan_opts = readstat_scan_options(preserve_order, keep_values);
     scan_opts.threads = Some(n_threads);
     scan_opts.chunk_size = Some(effective_batch_size);
-    if preserve_order {
-        scan_opts.preserve_order = Some(true);
-    }
 
     let sql_filter = sql_if.filter(|s| !s.trim().is_empty());
     let reader_n_rows = if sql_filter.is_some() {
@@ -1008,6 +1016,14 @@ fn read_to_stata_from_readstat_batches(
             Ok(df) => df,
             Err(e) => {
                 display(&format!("Error reading readstat batch: {}", e));
+                return Ok(198);
+            }
+        };
+
+        batch = match apply_transforms_to_batch(batch, readstat_info) {
+            Ok(df) => df,
+            Err(e) => {
+                display(&format!("Error converting SPSS dates: {}", e));
                 return Ok(198);
             }
         };
@@ -1092,12 +1108,22 @@ pub fn read_to_stata(
     parse_dates: bool,
     columns_varlist: &str,
     skip_metadata: bool,
+    keep_values: bool,
 ) -> Result<i32, Box<dyn Error>> {
     // Clear any stale cast error from a previous call
     set_macro("pq_cast_error", "", false);
 
-    if skip_metadata || !matches!(input_format, InputFormat::Parquet) {
+    // SAS/SPSS header: labels for pq.ado to apply, and SPSS period-date
+    // columns to convert (needed even with nostatametadata - it fixes values).
+    let readstat_info = readstat_info(path, input_format, keep_values);
+
+    if skip_metadata {
         crate::stata_metadata::clear_metadata_macro();
+    } else if !matches!(input_format, InputFormat::Parquet) {
+        match &readstat_info {
+            Some(info) => crate::stata_metadata::push_metadata_to_macros(&info.envelope),
+            None => crate::stata_metadata::clear_metadata_macro(),
+        }
     } else {
         match crate::stata_metadata::read_metadata_validated(path) {
             Ok(Some(envelope)) => crate::stata_metadata::push_metadata_to_macros(&envelope),
@@ -1189,6 +1215,8 @@ pub fn read_to_stata(
         format: input_format.as_str().to_string(),
         parse_dates,
         infer_schema_length,
+        preserve_order,
+        keep_values,
     };
     let cached_lf: Option<LazyFrame> = fast_cache::take(&cache_key).map(|df: DataFrame| df.lazy());
     let loaded_from_cache = cached_lf.is_some();
@@ -1219,6 +1247,8 @@ pub fn read_to_stata(
             stata_offset,
             batch_size,
             preserve_order,
+            keep_values,
+            readstat_info.as_ref(),
         );
     }
 
@@ -1227,22 +1257,30 @@ pub fn read_to_stata(
     let mut df = if let Some(lf) = cached_lf {
         lf
     } else {
-        match scan_lazyframe_with_options(
-        path,
-        safe_relaxed,
-        asterisk_to_variable_name,
-        input_format,
-        preserve_order,
-        csv_infer_schema_length,
-        csv_try_parse_dates,
-        csv_schema,
-    ) {
-        Ok(df) => df,
-        Err(e) => {
-            display(&format!("Error scanning lazyframe: {:?}", e));
-            return Ok(198);
-        },
-    }
+        let scanned = match scan_lazyframe_with_options(
+            path,
+            safe_relaxed,
+            asterisk_to_variable_name,
+            input_format,
+            preserve_order,
+            keep_values,
+            csv_infer_schema_length,
+            csv_try_parse_dates,
+            csv_schema,
+        ) {
+            Ok(df) => df,
+            Err(e) => {
+                display(&format!("Error scanning lazyframe: {:?}", e));
+                return Ok(198);
+            },
+        };
+        match apply_transforms(scanned, readstat_info.as_ref()) {
+            Ok(df) => df,
+            Err(e) => {
+                display(&format!("Error converting SPSS dates: {:?}", e));
+                return Ok(198);
+            }
+        }
     }; // end cached_lf else branch
     if prof {
         t_scan += t0.elapsed();
@@ -1323,6 +1361,24 @@ pub fn read_to_stata(
             t_sql += t0.elapsed();
         }
     }
+    }
+
+    // SAS/SPSS scans are polars AnonymousScans, which the streaming engine used
+    // below (sink_batches, sorted_window, collect_sampled_rows) cannot run
+    // ("not yet implemented: AnonymousScan"). Collect the projected, filtered
+    // frame with the in-memory engine first. Only reached for sort(), random
+    // samples, strL columns or globs: plain reads use the readstat batch
+    // iterator above.
+    if !loaded_from_cache && matches!(input_format, InputFormat::Sas | InputFormat::Spss) {
+        df = match df.collect() {
+            Ok(materialized) => materialized.lazy(),
+            Err(e) => {
+                let msg = format!("{:?}", e);
+                set_macro("pq_cast_error", &msg, false);
+                display(&format!("Error reading {} data: {}", input_format.as_str(), msg));
+                return Ok(198);
+            }
+        };
     }
 
     // Random sample: stream positions (within the filtered rows) to keep, already
@@ -2332,6 +2388,7 @@ pub fn write_overflow_batch_to_dta(
     input_format: InputFormat,
     infer_schema_length: usize,
     parse_dates: bool,
+    keep_values: bool,
 ) -> Result<i32, Box<dyn Error>> {
     use polars_readstat_rs::stata::writer::StataWriter;
 
@@ -2352,11 +2409,16 @@ pub fn write_overflow_batch_to_dta(
         safe_relaxed,
         asterisk_to_variable_name,
         input_format,
-        false,
+        // Rows past the first batch are located by position, so they must
+        // come in file order.
+        true,
+        keep_values,
         csv_infer_schema_length,
         csv_try_parse_dates,
         None,
-    ) {
+    )
+    .and_then(|lf| apply_transforms(lf, readstat_info(path, input_format, keep_values).as_ref()))
+    {
         Ok(lf) => lf,
         Err(e) => {
             display(&format!("write_overflow_dta: error scanning source data: {:?}", e));

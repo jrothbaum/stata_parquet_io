@@ -15,6 +15,7 @@ pub mod utilities;
 pub mod downcast;
 pub mod fast_cache;
 pub mod parquet_stats;
+pub mod readstat_meta;
 
 use std::ptr;
 
@@ -41,11 +42,55 @@ pub static mut _stata_: *mut stata_sys::ST_plugin = ptr::null_mut();
 // detect it's too late.
 static POLARS_TOUCHED: AtomicBool = AtomicBool::new(false);
 
+/// Keeps this library loaded until the process exits.
+///
+/// `clear all` (and `discard`, `program drop`) makes Stata unload the plugin,
+/// but polars' and rayon's worker threads outlive the call that started them
+/// and are still parked inside this library. Once it is unmapped, the next
+/// time any of them wakes the process crashes (0xC0000005 in
+/// "pq.plugin_unloaded" on Windows) or hangs. Pinning makes the unload a
+/// no-op; a later `program pq_plugin, plugin using(...)` reuses the same
+/// copy, with its thread pools and settings intact.
+fn pin_library() {
+    static PINNED: std::sync::Once = std::sync::Once::new();
+    PINNED.call_once(|| {
+        #[cfg(windows)]
+        unsafe {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetModuleHandleExW(flags: u32, module_name: *const u16, module: *mut *mut std::ffi::c_void) -> i32;
+            }
+            const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
+            const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
+            let mut module: *mut std::ffi::c_void = ptr::null_mut();
+            // With FROM_ADDRESS, the "name" is any address inside this module.
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                pin_library as *const () as *const u16,
+                &mut module,
+            );
+        }
+        #[cfg(unix)]
+        unsafe {
+            // Re-open this library by its own path with RTLD_NODELETE (and
+            // RTLD_NOLOAD, so nothing new is loaded): the loader then keeps it
+            // mapped through every later dlclose.
+            let mut info: libc::Dl_info = std::mem::zeroed();
+            if libc::dladdr(pin_library as *const () as *const libc::c_void, &mut info) != 0
+                && !info.dli_fname.is_null()
+            {
+                libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_NOLOAD | libc::RTLD_NODELETE);
+            }
+        }
+    });
+}
+
 #[no_mangle]
 pub extern "C" fn pginit(p: *mut stata_sys::ST_plugin) -> stata_sys::ST_retcode {
     unsafe {
         _stata_ = p;
     }
+    pin_library();
     // polars' defaults scan every file of a multi-file dataset at once and prefetch
     // 2 x n_threads row groups per file. Reads keep row order, so everything ahead of
     // the current file is buffered - close to the whole dataset in memory. These
@@ -194,6 +239,7 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                 };
                 let columns_varlist = if subfunction_args.len() > 19 { subfunction_args[19] } else { "" };
                 let skip_metadata = subfunction_args.get(20).map(|s| *s == "1").unwrap_or(false);
+                let keep_values = subfunction_args.get(21).map(|s| *s == "1").unwrap_or(false);
                 let input_format = match InputFormat::from_str(format_arg) {
                     Some(f) => f,
                     None => {
@@ -224,6 +270,7 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                     parse_dates,
                     columns_varlist,
                     skip_metadata,
+                    keep_values,
                 );
         
                 // Use match to handle the Result
@@ -302,6 +349,8 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                 let binary_to_string = if subfunction_args.len() > 15 { subfunction_args[15] == "1" } else { false };
                 let cast_strict = if subfunction_args.len() > 16 { subfunction_args[16] != "0" } else { true };
                 let safe_int64 = if subfunction_args.len() > 17 { subfunction_args[17] == "1" } else { false };
+                let preserve_order = subfunction_args.get(18).map(|s| *s == "1").unwrap_or(false);
+                let keep_values = subfunction_args.get(19).map(|s| *s == "1").unwrap_or(false);
                 return file_summary(
                         subfunction_args[0],
                         subfunction_args[1].parse::<u8>().unwrap_or(0) != 0,
@@ -322,6 +371,8 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                         binary_to_string,
                         cast_strict,
                         safe_int64,
+                        preserve_order,
+                        keep_values,
                     ) as ST_retcode;
             },
             "save" => {
@@ -413,6 +464,7 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                 } else {
                     false
                 };
+                let keep_values = subfunction_args.get(13).map(|s| *s == "1").unwrap_or(false);
                 let input_format = match InputFormat::from_str(format_arg) {
                     Some(f) => f,
                     None => {
@@ -442,6 +494,7 @@ pub extern "C" fn stata_call(argc: c_int, argv: *const *const c_char) -> ST_retc
                     input_format,
                     infer_schema_length,
                     parse_dates,
+                    keep_values,
                 );
 
                 match result {

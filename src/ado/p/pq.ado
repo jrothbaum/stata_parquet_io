@@ -275,10 +275,14 @@ program pq_merge
 			infer_schema_length(integer 10000)	///
 			parse_dates				///
 			preserve_order			///
+			keep_values				///
 			drop(string)			///
 			drop_strl					///
 			format(string)			///
+			auto_fast_limit_mb(integer 100)	///
 		]
+	//	auto_fast_limit_mb() is an undocumented developer option, passed
+	//	through to pq use (see pq_use_append).
 
 
 
@@ -314,9 +318,11 @@ program pq_merge
 												infer_schema_length(`infer_schema_length')	///
 												`parse_dates'				///
 												`preserve_order'				///
+												`keep_values'					///
 												`format_opt'					///
 												drop(`drop')					///
-												`drop_strl'
+												`drop_strl'						///
+												auto_fast_limit_mb(`auto_fast_limit_mb')
 		quietly save `t_save'
 		//	sum
 	}
@@ -392,6 +398,7 @@ program pq_use_append
 						batch_size(string)	///
 						max_obs_per_batch(integer 0)	///
 						preserve_order			///
+						keep_values				///
 						drop(string)			///
 						drop_strl				///
 						format(string)			///
@@ -402,7 +409,12 @@ program pq_use_append
 						safe_int64			///
 						binary_to_string	///
 						NOSTATAMETADATA	///
-						metadata_only]
+						metadata_only		///
+						auto_fast_limit_mb(integer 100)]
+	//	auto_fast_limit_mb() is an undocumented developer option: files whose
+	//	estimated in-memory size is under this many MB are collected once in
+	//	describe and handed to read (see describe.rs). Set it to 0 to test the
+	//	non-cached path on small files.
 
 	local pq_namelist_buf `"`namelist'"'
 		
@@ -514,6 +526,13 @@ program pq_use_append
 		di as text "note: preserve_order ignored for format(`source_format'); only used for sas/spss reads."
 		local b_preserve_order = 0
 	}
+	//	keep_values: load value-labelled SPSS numerics as their codes, with
+	//	Stata value labels attached, instead of as the label text.
+	local b_keep_values = "`keep_values'" != ""
+	if (`b_keep_values' & !inlist("`source_format'", "sas", "spss")) {
+		di as text "note: keep_values ignored for format(`source_format'); only used for sas/spss reads."
+		local b_keep_values = 0
+	}
 	local b_parse_dates = "`parse_dates'" != ""
 	pq_normalize_csv_opts, source_format(`source_format') infer_schema_length(`infer_schema_length') b_parse_dates(`b_parse_dates')
 	local infer_schema_length_for_plugin = r(infer_schema_length_for_plugin)
@@ -579,7 +598,7 @@ program pq_use_append
 	local b_cast_strict = ("`lax'" == "")
 	local b_safe_int64 = ("`safe_int64'" != "")
 	local pq_cast_buf `cast'
-	plugin call polars_parquet_plugin, describe "`using'" `b_quiet' `b_detailed' `"`sql_if'"' "`asterisk_to_variable'" `b_compress' `b_compress_string_to_numeric' "`source_format'" `infer_schema_length_for_plugin' `parse_dates_for_plugin' `b_fast' 100 "pq_namelist_buf" "`drop'" "pq_cast_buf" `b_binary_to_string' `b_cast_strict' `b_safe_int64'
+	plugin call polars_parquet_plugin, describe "`using'" `b_quiet' `b_detailed' `"`sql_if'"' "`asterisk_to_variable'" `b_compress' `b_compress_string_to_numeric' "`source_format'" `infer_schema_length_for_plugin' `parse_dates_for_plugin' `b_fast' `auto_fast_limit_mb' "pq_namelist_buf" "`drop'" "pq_cast_buf" `b_binary_to_string' `b_cast_strict' `b_safe_int64' `b_preserve_order' `b_keep_values'
 	if (_rc) {
 		if (`"`pq_cast_error'"' != "") di as error "`pq_cast_error'"
 		exit _rc
@@ -905,7 +924,7 @@ program pq_use_append
 	//	strl col names and dta path are passed so the plugin writes the strl .dta
 	//	in the same scan as the non-strl columns (consistent sampling)
 	local b_skip_metadata = ("`nostatametadata'" != "")
-	capture noisily plugin call polars_parquet_plugin, read "`using'" "from_macro" `row_to_read' `offset' `"`sql_if'"' `"`mapping'"' `vertical_relaxed' "`asterisk_to_variable'" "`sort'" `n_obs_already' `random_share' `random_seed' `batch_size_for_plugin' "`strl_col_names'" "`temp_strl_dta'" "`source_format'" `b_preserve_order' `infer_schema_length_for_plugin' `parse_dates_for_plugin' "" `b_skip_metadata'
+	capture noisily plugin call polars_parquet_plugin, read "`using'" "from_macro" `row_to_read' `offset' `"`sql_if'"' `"`mapping'"' `vertical_relaxed' "`asterisk_to_variable'" "`sort'" `n_obs_already' `random_share' `random_seed' `batch_size_for_plugin' "`strl_col_names'" "`temp_strl_dta'" "`source_format'" `b_preserve_order' `infer_schema_length_for_plugin' `parse_dates_for_plugin' "" `b_skip_metadata' `b_keep_values'
 	local _read_rc = _rc
 	if (`_read_rc') {
 		if (`b_append' & !`all_strl_append' & `n_obs_already' < _N) {
@@ -1002,7 +1021,7 @@ program pq_use_append
 			`relax_opt' asterisk_to_variable("`asterisk_to_variable'") ///
 			random_share(`random_share') random_seed(`random_seed') format(`source_format') ///
 			infer_schema_length(`infer_schema_length_for_plugin') ///
-			parse_dates(`parse_dates_for_plugin')
+			parse_dates(`parse_dates_for_plugin') keep_values(`b_keep_values')
 
 		//	Append the overflow .dta
 		quietly append using "`temp_overflow_dta'"
@@ -1887,7 +1906,8 @@ program pq_write_overflow_dta
 	syntax, using(string) output(string) offset(integer) n_rows(integer) ///
 	        columns(string) [if_clause(string) relax asterisk_to_variable(string) ///
 	        random_share(real 0) random_seed(integer 0) format(string) ///
-	        infer_schema_length(integer 10000) parse_dates(integer 0)]
+	        infer_schema_length(integer 10000) parse_dates(integer 0) ///
+	        keep_values(integer 0)]
 
 	if (`infer_schema_length' < 0) {
 		display as error `"infer_schema_length() must be >= 0, passed `infer_schema_length'"'
@@ -1916,7 +1936,7 @@ program pq_write_overflow_dta
 	// Call plugin to write overflow rows to .dta
 	// This writes ALL columns (both strL and non-strL) for the overflow slice
 	// Args: parquet_path, dta_output, columns, n_rows, offset, sql_if, relax, asterisk_to_variable, random_share, random_seed
-	plugin call polars_parquet_plugin, write_overflow_dta "`using'" "`output'" "`columns'" `n_rows' `offset' `"`if_clause'"' `b_relax' "`asterisk_to_variable'" `random_share' `random_seed' "`source_format'" `infer_schema_length' `parse_dates_for_plugin'
+	plugin call polars_parquet_plugin, write_overflow_dta "`using'" "`output'" "`columns'" `n_rows' `offset' `"`if_clause'"' `b_relax' "`asterisk_to_variable'" `random_share' `random_seed' "`source_format'" `infer_schema_length' `parse_dates_for_plugin' `keep_values'
 end
 
 

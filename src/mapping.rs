@@ -92,6 +92,35 @@ pub fn widen_with_recorded_type(verified_safe: StataType, recorded: Option<Stata
 }
 
 /// Returns true for Polars string-like types that need length measurement.
+/// Types the read path can write into Stata as they are. describe() casts
+/// any other numeric type (Decimal, Float16, 128-bit integers) to Float64,
+/// and drops the rest (List, Array, Struct, Duration, Object, ...) with a
+/// message, since their values would otherwise arrive silently missing.
+pub fn is_natively_supported(dtype: &DataType) -> bool {
+    matches!(
+        dtype,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Date
+            | DataType::Time
+            | DataType::Datetime(_, _)
+            | DataType::String
+            | DataType::Categorical(_, _)
+            | DataType::Enum(_, _)
+            | DataType::Binary
+            | DataType::Null
+    )
+}
+
 pub fn is_string_type(dtype: &DataType) -> bool {
     matches!(dtype, DataType::String | DataType::Categorical(_, _) | DataType::Enum(_, _))
 }
@@ -133,8 +162,12 @@ pub fn map_polars_to_stata(
             }
         },
         DataType::Binary => StataType::Binary,
-        
-        // Other types default to Double (most flexible numeric type)
+        // All-null column: every value is missing, so the narrowest type will do.
+        DataType::Null => StataType::Byte,
+
+        // Other types default to Double (most flexible numeric type).
+        // describe() casts or drops every type not listed above (see
+        // is_natively_supported), so this is only reached by direct callers.
         _ => {
             display(&format!("Undefined parquet type: {}", dtype));
 
@@ -247,13 +280,13 @@ fn match_var_format_stata(format_str: &str) -> Option<StataType> {
         return Some(StataType::DateTime);
     }
     
-    // 3. Check for DATE formats
-    if format_lower.starts_with("%td") || format_lower.starts_with("%d") ||
-       format_lower.starts_with("%tw") || format_lower.starts_with("%tm") || 
-       format_lower.starts_with("%tq") || format_lower.starts_with("%th") || 
-       format_lower.starts_with("%ty") || format_lower.starts_with("%tb") ||
-       format_lower == "%tdd_m_y" || format_lower == "%tdccyy-nn-dd" ||
-       format_lower == "%d"{
+    // 3. Check for DATE formats. Only %td (and the old %d) count days since
+    //    01jan1960, which is what a Parquet DATE holds after the epoch shift.
+    //    %tw/%tm/%tq/%th/%ty count weeks/months/quarters/halves/years and %tb
+    //    counts business days, so writing them as DATE would turn 2020m2
+    //    (721) into 22dec1961. They are written as plain integers instead;
+    //    statametadata records the format to restore it on `pq use`.
+    if format_lower.starts_with("%td") || format_lower.starts_with("%d") {
         return Some(StataType::Date);
     }
     

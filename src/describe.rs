@@ -7,7 +7,14 @@ use std::time::{Duration, Instant};
 use glob::glob;
 
 use crate::fast_cache::{self, FastCacheKey, resolve_varlist};
-use crate::mapping::{is_string_type, schema_with_stata_types, widen_with_recorded_type, StataType};
+use crate::mapping::{
+    is_natively_supported,
+    is_string_type,
+    schema_with_stata_types,
+    widen_with_recorded_type,
+    StataType,
+};
+use crate::readstat_meta::{apply_transforms, readstat_info};
 use crate::stata_interface::{
     ST_retcode,
     display,
@@ -53,6 +60,8 @@ pub fn file_summary(
     binary_to_string: bool,
     cast_strict: bool,
     safe_int64: bool,
+    preserve_order: bool,
+    keep_values: bool,
 ) -> i32 {
     let prof = profile_timing_enabled();
     let t_total = Instant::now();
@@ -95,22 +104,29 @@ pub fn file_summary(
     let csv_try_parse_dates = matches!(input_format, InputFormat::Csv) && parse_dates;
     
     let t0 = Instant::now();
+    // preserve_order must reach this scan too: in fast mode the frame
+    // collected here is what `read` loads.
+    let readstat_info = readstat_info(path, input_format, keep_values);
     let mut df = match scan_lazyframe_with_options(
         &path,
         safe_relaxed,
         asterisk_to_variable_name,
         input_format,
-        false,
+        preserve_order,
+        keep_values,
         csv_infer_schema_length,
         csv_try_parse_dates,
         None,
-    ) {
+    )
+    .and_then(|lf| apply_transforms(lf, readstat_info.as_ref()))
+    {
         Ok(df) => df,
         Err(e) => {
             display(&format!("Error scanning lazyframe: {:?}", e));
             return 198
         },
     };
+    let engine = stats_engine(input_format);
     if prof {
         t_scan += t0.elapsed();
     }
@@ -178,6 +194,21 @@ pub fn file_summary(
         }
     }
 
+    // Types Stata can't hold as they are. Numeric ones (Decimal, Float16,
+    // 128-bit integers) become doubles; the rest (List, Struct, Duration, ...)
+    // are dropped with a message rather than loaded as all-missing columns.
+    let mut unsupported_cols: Vec<(String, String)> = Vec::new();
+    for (name, dtype) in scan_schema.iter() {
+        if cast_map.contains_key(name.as_str()) || is_natively_supported(dtype) {
+            continue;
+        }
+        if dtype.is_numeric() {
+            cast_map.insert(name.to_string(), "float64".to_string());
+        } else {
+            unsupported_cols.push((name.to_string(), format!("{}", dtype)));
+        }
+    }
+
     // Stata has no native 64-bit integer type, so Int64/UInt64 columns are stored as
     // doubles. Doubles only preserve integer precision up to +/-2^53, so values
     // outside that range silently collide (distinct ids can become indistinguishable).
@@ -206,7 +237,7 @@ pub fn file_summary(
         .collect();
 
     if !int64_candidates.is_empty() {
-        match find_int64_precision_overflow_columns(&df, &int64_candidates) {
+        match find_int64_precision_overflow_columns(&df, &int64_candidates, engine.clone()) {
             Ok(overflow_cols) if !overflow_cols.is_empty() => {
                 if safe_int64 {
                     for name in &overflow_cols {
@@ -294,13 +325,22 @@ pub fn file_summary(
     // then apply the drop list. This replicates pq_match_variables in Rust so that
     // the cache key uses exact resolved names and matched_vars is set for the ADO code.
     let schema_col_strs: Vec<&str> = schema.iter_names().map(|s| s.as_str()).collect();
-    let matched_cols = match resolve_varlist(columns_varlist, &schema_col_strs, drop_list) {
+    let mut matched_cols = match resolve_varlist(columns_varlist, &schema_col_strs, drop_list) {
         Ok(v) => v,
         Err(e) => {
             display(&e);
             return 198 as ST_retcode;
         }
     };
+    for (name, dtype) in &unsupported_cols {
+        if let Some(pos) = matched_cols.iter().position(|c| c == name) {
+            matched_cols.remove(pos);
+            display(&format!(
+                "Dropping {}: type {} is not supported (cast() it to a supported type to load it)",
+                name, dtype
+            ));
+        }
+    }
     // Set matched vars macros for use by ADO and read().
     let _ = set_macro("matched_vars", &matched_cols.join(" "), false);
     let _ = set_macro("matched_var_count", &matched_cols.len().to_string(), false);
@@ -377,13 +417,15 @@ pub fn file_summary(
             format: input_format.as_str().to_string(),
             parse_dates,
             infer_schema_length,
+            preserve_order,
+            keep_values,
         };
         fast_cache::store(cache_key, cache_df);
         stats
     } else {
         // Non-fast path: cache already cleared at top of function.
         if detailed {
-            match collect_row_count_and_string_lengths(&df, &matched_schema) {
+            match collect_row_count_and_string_lengths(&df, &matched_schema, engine.clone()) {
                 Ok(v) => v,
                 Err(e) => {
                     display(&format!("Error collecting detailed describe stats: {:?}", e));
@@ -393,13 +435,29 @@ pub fn file_summary(
         } else {
             let n_rows = if let Some(sql) = sql_filter {
                 if matches!(input_format, InputFormat::Sas | InputFormat::Spss) {
-                    filtered_row_count_readstat_with_sql(path, input_format, sql)
-                        .unwrap_or_else(|| get_row_count(&df).unwrap())
+                    filtered_row_count_readstat_with_sql(
+                        path,
+                        input_format,
+                        sql,
+                        keep_values,
+                        readstat_info.as_ref(),
+                    )
+                    .map(Ok)
+                    .unwrap_or_else(|| get_row_count(&df, engine.clone()))
                 } else {
-                    get_row_count(&df).unwrap()
+                    get_row_count(&df, engine.clone())
                 }
             } else {
-                get_metadata_row_count(path, input_format).unwrap_or_else(|| get_row_count(&df).unwrap())
+                get_metadata_row_count(path, input_format)
+                    .map(Ok)
+                    .unwrap_or_else(|| get_row_count(&df, engine.clone()))
+            };
+            let n_rows = match n_rows {
+                Ok(n) => n,
+                Err(e) => {
+                    display(&format!("Error counting rows: {:?}", e));
+                    return 198 as ST_retcode;
+                }
             };
             (n_rows, HashMap::new())
         }
@@ -581,9 +639,21 @@ fn safe_integer_type_overrides(
 /// `candidates` (Int64/UInt64 columns) whose min or max, cast to f64, falls outside
 /// that range. Uses a single min/max aggregation over just the candidate columns
 /// rather than collecting the full frame.
+/// Engine for describe's whole-file aggregations. Streaming keeps memory
+/// bounded, but SAS/SPSS scans are polars AnonymousScans, which the streaming
+/// engine can't run ("not yet implemented: AnonymousScan"). The in-memory
+/// engine still pushes the projection into the readstat reader.
+fn stats_engine(input_format: InputFormat) -> Engine {
+    match input_format {
+        InputFormat::Sas | InputFormat::Spss => Engine::InMemory,
+        _ => Engine::Streaming,
+    }
+}
+
 fn find_int64_precision_overflow_columns(
     df: &LazyFrame,
     candidates: &[PlSmallStr],
+    engine: Engine,
 ) -> Result<Vec<PlSmallStr>, PolarsError> {
     const MAX_SAFE_INT_AS_DOUBLE: f64 = 9_007_199_254_740_992.0; // 2^53
 
@@ -597,7 +667,7 @@ fn find_int64_precision_overflow_columns(
         })
         .collect();
 
-    let stats_df = df.clone().select(stats_exprs).collect_with_engine(Engine::Streaming)?.unwrap_single();
+    let stats_df = df.clone().select(stats_exprs).collect_with_engine(engine)?.unwrap_single();
 
     let mut overflow_cols = Vec::new();
     for name in candidates {
@@ -616,6 +686,7 @@ fn find_int64_precision_overflow_columns(
 fn collect_row_count_and_string_lengths(
     df: &LazyFrame,
     schema: &Schema,
+    engine: Engine,
 ) -> Result<(usize, HashMap<PlSmallStr, usize>), PolarsError> {
     let string_columns: Vec<PlSmallStr> = schema
         .iter()
@@ -634,9 +705,10 @@ fn collect_row_count_and_string_lengths(
         );
     }
 
-    // Streaming keeps memory bounded: the in-memory engine would materialize every
-    // (filtered) string column across all files before taking the max.
-    let result_df = df.clone().select(exprs).collect_with_engine(Engine::Streaming)?.unwrap_single();
+    // Streaming (where the source allows it, see stats_engine) keeps memory
+    // bounded: the in-memory engine materializes every (filtered) string
+    // column across all files before taking the max.
+    let result_df = df.clone().select(exprs).collect_with_engine(engine)?.unwrap_single();
 
     let n_rows = result_df
         .column("__n_rows")?
@@ -690,17 +762,12 @@ pub fn get_schema(path:&str) -> PolarsResult<Schema> {
     Ok(schema.as_ref().clone())
 }
 
-pub fn get_row_count(lazy_df: &LazyFrame) -> Result<usize, PolarsError> {
-    // Create a new LazyFrame with just the count
-
+pub fn get_row_count(lazy_df: &LazyFrame, engine: Engine) -> Result<usize, PolarsError> {
     let count_df = lazy_df.clone()
-                                .select([len().alias("n_rows")])
-                                .collect_with_engine(Engine::Streaming)
-                                .unwrap()
-                                .unwrap_single();
-
-    let count = count_df.column("n_rows").unwrap().get(0).unwrap().try_extract::<usize>().unwrap();
-    Ok(count)
+        .select([len().alias("n_rows")])
+        .collect_with_engine(engine)?
+        .unwrap_single();
+    count_df.column("n_rows")?.get(0)?.try_extract::<usize>()
 }
 
 /// Compute row count and max string lengths from an already-collected DataFrame.

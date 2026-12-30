@@ -49,7 +49,7 @@ polars-readstat-rs = "0.26.0"
 sqlparser = { version = "0.60", features = ["visitor"] }
 # polars-readstat-rs = { path = "../polars_readstat/crates/polars_readstat_rs" }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 

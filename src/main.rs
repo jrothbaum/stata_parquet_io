@@ -21,6 +21,7 @@ pub mod utilities;
 pub mod downcast;
 pub mod fast_cache;
 pub mod parquet_stats;
+pub mod readstat_meta;
 
 #[cfg(debug_assertions)]
 mod sql_from_if;
